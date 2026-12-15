@@ -1,0 +1,157 @@
+WHITESPACE = _{ " " | "\t" | "\r" | "\n" }
+COMMENT    = _{ ("//" ~ (!("\r" | "\n") ~ ANY)*) | ("/*" ~ (!"*/" ~ ANY)* ~ "*/") }
+
+kv_document = { SOI ~ (kv3_document | kv1_document) ~ EOI }
+
+// ======================== KV3 (tier0.dll LoadKV3 / keyvalues3_textreader.cpp) ========================
+kv3_document          = { kv3_header ~ kv3_value }
+kv3_noheader_document = { SOI ~ kv3_value ~ EOI }
+
+kv3_header = {
+    "<!--" ~ "kv3"
+    ~ "encoding:" ~ kv3_ident ~ ":version{" ~ kv3_uuid ~ "}"
+    ~ "format:"   ~ kv3_ident ~ ":version{" ~ kv3_uuid ~ "}"
+    ~ "-->"
+}
+
+kv3_uuid  = @{ (ASCII_HEX_DIGIT | "-")+ }
+kv3_ident = @{ (ASCII_ALPHANUMERIC | "_" | "-")+ }
+
+kv3_value = {
+    kv3_typed
+    | kv3_metadata
+    | kv3_untyped
+}
+
+kv3_untyped = {
+    kv3_object
+    | kv3_blob
+    | kv3_array
+    | kv3_scalar
+}
+
+// Specific types (0..39 in tier0.dll 0x7ff98bb4c880..0x7ff98bb4c9b8)
+kv3_specific_type = @{
+    (
+        "ehandle_serialize"
+        | "rotation_vector"
+        | "resource_name"
+        | "string_token"
+        | "binary_blob"
+        | "unspecified"
+        | "entity_name"
+        | "soundevent"
+        | "quaternion"
+        | "matrix3x4"
+        | "transform"
+        | "panorama"
+        | "subclass"
+        | "localize"
+        | "vector2d"
+        | "vector4d"
+        | "uchar32"
+        | "pointer"
+        | "color32"
+        | "float32"
+        | "float64"
+        | "ehandle"
+        | "invalid"
+        | "resource"
+        | "uint16"
+        | "uint32"
+        | "uint64"
+        | "qangle"
+        | "vector"
+        | "string"
+        | "bool8"
+        | "char8"
+        | "int16"
+        | "int32"
+        | "int64"
+        | "uint8"
+        | "array"
+        | "table"
+        | "int8"
+        | "null"
+    ) ~ !(ASCII_ALPHANUMERIC | "_")
+}
+
+kv3_typed    = { kv3_specific_type ~ ":" ~ (kv3_metadata | kv3_untyped) }
+kv3_metadata = { kv3_ident ~ "{" ~ kv3_meta_item* ~ "}" ~ kv3_untyped }
+kv3_meta_item = { (kv3_string | kv3_ident) ~ "=" ~ kv3_value ~ ("," | ";")? | kv3_value ~ ("," | ";")? }
+
+kv3_object = { "{" ~ kv3_pair* ~ "}" }
+kv3_pair   = { kv3_key ~ "=" ~ kv3_value ~ ("," | ";")? }
+kv3_key    = { kv3_string | kv3_ident }
+kv3_array  = { "[" ~ (kv3_value ~ ("," ~ kv3_value)* ~ ","?)? ~ "]" }
+kv3_blob   = { "#[" ~ kv3_hex_byte* ~ "]" }
+kv3_hex_byte = @{ ASCII_HEX_DIGIT{2} }
+
+kv3_scalar = {
+    kv3_multiline
+    | kv3_string
+    | kv3_null
+    | kv3_bool
+    | kv3_number
+}
+
+kv3_null = @{ "null" ~ !(ASCII_ALPHANUMERIC | "_") }
+kv3_bool = @{ ("true" | "false") ~ !(ASCII_ALPHANUMERIC | "_") }
+
+kv3_number = @{ kv3_float | kv3_hex_int | kv3_int }
+kv3_hex_int = @{ ("+" | "-")? ~ ^"0x" ~ ASCII_HEX_DIGIT+ }
+kv3_float   = @{
+    ("+" | "-")?
+    ~ (
+        ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT* ~ (^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+)?
+        | "." ~ ASCII_DIGIT+ ~ (^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+)?
+        | ASCII_DIGIT+ ~ ^"e" ~ ("+" | "-")? ~ ASCII_DIGIT+
+    )
+}
+kv3_int = @{ ("+" | "-")? ~ ASCII_DIGIT+ }
+
+kv3_multiline      = @{ "\"\"\"" ~ kv3_multiline_char* ~ "\"\"\"" }
+kv3_multiline_char = @{ "\\\"\"\"" | (!"\"\"\"" ~ ANY) }
+
+kv3_string = @{ "\"" ~ kv3_char* ~ "\"" }
+kv3_char   = @{
+    "\\u" ~ ASCII_HEX_DIGIT{4}
+    | "\\" ~ ANY
+    | (!("\"" | "\\") ~ ANY)
+}
+
+// ======================== KV1 (tier0.dll KeyValues::LoadFromBuffer) ========================
+kv1_document  = { (kv1_directive | kv1_entry)* }
+kv1_directive = { (^"#include" | ^"#base") ~ kv1_token }
+
+// Conditionals are only allowed after the value/block, never between key and value
+kv1_entry = {
+    kv1_token ~ (
+        kv1_block
+        | ("=" ~ (kv1_block | kv1_token))
+        | kv1_token
+    ) ~ kv1_cond?
+}
+
+kv1_block = { "{" ~ (kv1_directive | kv1_entry)* ~ "}" }
+
+kv1_cond       = { "[" ~ kv1_cond_expr ~ "]" }
+kv1_cond_expr  = { kv1_cond_or }
+kv1_cond_or    = { kv1_cond_and ~ ("||" ~ kv1_cond_and)* }
+kv1_cond_and   = { kv1_cond_unary ~ ("&&" ~ kv1_cond_unary)* }
+kv1_cond_unary = { "!" ~ kv1_cond_unary | "(" ~ kv1_cond_expr ~ ")" | kv1_cond_sym }
+kv1_cond_sym   = @{ "$"? ~ (ASCII_ALPHA | "_") ~ (ASCII_ALPHANUMERIC | "_")* }
+
+kv1_token = { kv1_quoted | kv1_unquoted }
+
+kv1_quoted = @{ "\"" ~ kv1_qchar* ~ "\"" }
+kv1_qchar  = @{
+    "\\" ~ ("\"" | "'" | "?" | "\\" | "a" | "b" | "f" | "n" | "r" | "t" | "v")
+    | "\\" ~ ANY
+    | (!("\"" | "\\") ~ ANY)
+}
+
+kv1_unquoted = @{
+    !("//" | "/*" | "[" | "{" | "}" | "=" | "\"")
+    ~ (!(" " | "\t" | "\r" | "\n" | "{" | "}" | "=" | "\"" | "[" | "]") ~ ANY)+
+}

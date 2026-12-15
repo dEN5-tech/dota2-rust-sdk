@@ -522,6 +522,311 @@ fn read_crate_name(project_dir: &Path) -> Result<(String, bool), String> {
     Ok((crate_name.replace('-', "_"), has_client_feature))
 }
 
+struct ParsedSpecial {
+    key: String,
+    values: String,
+    en_label: String,
+    ru_label: String,
+}
+
+struct ParsedAbilityDef {
+    name: String,
+    texture: String,
+    behavior_kv: String,
+    cast_range: String,
+    cooldown: String,
+    mana_cost: String,
+    cast_point: String,
+    specials: Vec<ParsedSpecial>,
+    en_name: String,
+    en_desc: String,
+    en_summary: String,
+    ru_name: String,
+    ru_desc: String,
+    ru_summary: String,
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                collect_rs_files(&p, out);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+}
+
+fn extract_quoted_field(block: &str, field: &str) -> Option<String> {
+    let needle = format!("{field}:");
+    let pos = block.find(&needle)?;
+    let rest = block[pos + needle.len()..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut i = 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let ch = bytes[i] as char;
+        if ch == '\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1] as char;
+            out.push(next);
+            i += 2;
+            continue;
+        }
+        if ch == '"' {
+            return Some(out);
+        }
+        out.push(ch);
+        i += 1;
+    }
+    None
+}
+
+fn extract_balanced_block(src: &str, open_idx: usize, open_ch: char, close_ch: char) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (rel_i, ch) in src[open_idx..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_str = true;
+            continue;
+        }
+        if ch == open_ch {
+            depth += 1;
+        } else if ch == close_ch {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&src[open_idx + 1..open_idx + rel_i]);
+            }
+        }
+    }
+    None
+}
+
+fn parse_behavior_kv(block: &str) -> String {
+    let Some(pos) = block.find("behavior:") else {
+        return "DOTA_ABILITY_BEHAVIOR_PASSIVE".to_string();
+    };
+    let line = block[pos + "behavior:".len()..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    let mut flags = Vec::new();
+    for (needle, kv) in [
+        ("HIDDEN", "DOTA_ABILITY_BEHAVIOR_HIDDEN"),
+        ("PASSIVE", "DOTA_ABILITY_BEHAVIOR_PASSIVE"),
+        ("NO_TARGET", "DOTA_ABILITY_BEHAVIOR_NO_TARGET"),
+        ("UNIT_TARGET", "DOTA_ABILITY_BEHAVIOR_UNIT_TARGET"),
+        ("POINT", "DOTA_ABILITY_BEHAVIOR_POINT"),
+        ("AOE", "DOTA_ABILITY_BEHAVIOR_AOE"),
+        ("CHANNELLED", "DOTA_ABILITY_BEHAVIOR_CHANNELLED"),
+        ("TOGGLE", "DOTA_ABILITY_BEHAVIOR_TOGGLE"),
+        ("AUTOCAST", "DOTA_ABILITY_BEHAVIOR_AUTOCAST"),
+        ("IMMEDIATE", "DOTA_ABILITY_BEHAVIOR_IMMEDIATE"),
+    ] {
+        if line.contains(needle) {
+            flags.push(kv);
+        }
+    }
+    if flags.is_empty() {
+        "DOTA_ABILITY_BEHAVIOR_PASSIVE".to_string()
+    } else {
+        flags.join(" | ")
+    }
+}
+
+fn parse_ability_defs_from_src(src_dir: &Path) -> Vec<ParsedAbilityDef> {
+    let mut files = Vec::new();
+    collect_rs_files(src_dir, &mut files);
+    files.sort();
+    let mut out = Vec::new();
+
+    for f in files {
+        let Ok(text) = fs::read_to_string(&f) else {
+            continue;
+        };
+        let mut cursor = 0;
+        while let Some(rel) = text[cursor..].find("AbilityDef") {
+            let idx = cursor + rel;
+            let after = &text[idx + "AbilityDef".len()..];
+            let trimmed = after.trim_start();
+            if trimmed.starts_with('{') {
+                let brace_pos = idx + "AbilityDef".len() + (after.len() - trimmed.len());
+                if let Some(body) = extract_balanced_block(&text, brace_pos, '{', '}') {
+                    if let Some(name) = extract_quoted_field(body, "name") {
+                        let mut specials = Vec::new();
+                        let mut sp_cursor = 0;
+                        while let Some(srel) = body[sp_cursor..].find("AbilitySpecial") {
+                            let sidx = sp_cursor + srel;
+                            let safter = &body[sidx + "AbilitySpecial".len()..];
+                            let strimmed = safter.trim_start();
+                            if strimmed.starts_with('{') {
+                                let sb = sidx + "AbilitySpecial".len() + (safter.len() - strimmed.len());
+                                if let Some(sbody) = extract_balanced_block(body, sb, '{', '}') {
+                                    if let Some(key) = extract_quoted_field(sbody, "key") {
+                                        specials.push(ParsedSpecial {
+                                            key,
+                                            values: extract_quoted_field(sbody, "values").unwrap_or_default(),
+                                            en_label: extract_quoted_field(sbody, "en_label").unwrap_or_default(),
+                                            ru_label: extract_quoted_field(sbody, "ru_label").unwrap_or_default(),
+                                        });
+                                    }
+                                    sp_cursor = sb + sbody.len() + 2;
+                                    continue;
+                                }
+                            }
+                            sp_cursor = sidx + "AbilitySpecial".len();
+                        }
+
+                        out.push(ParsedAbilityDef {
+                            name,
+                            texture: extract_quoted_field(body, "texture").unwrap_or_default(),
+                            behavior_kv: parse_behavior_kv(body),
+                            cast_range: extract_quoted_field(body, "cast_range").unwrap_or_default(),
+                            cooldown: extract_quoted_field(body, "cooldown").unwrap_or_default(),
+                            mana_cost: extract_quoted_field(body, "mana_cost").unwrap_or_default(),
+                            cast_point: extract_quoted_field(body, "cast_point").unwrap_or_default(),
+                            specials,
+                            en_name: extract_quoted_field(body, "en_name").unwrap_or_default(),
+                            en_desc: extract_quoted_field(body, "en_desc").unwrap_or_default(),
+                            en_summary: extract_quoted_field(body, "en_summary").unwrap_or_default(),
+                            ru_name: extract_quoted_field(body, "ru_name").unwrap_or_default(),
+                            ru_desc: extract_quoted_field(body, "ru_desc").unwrap_or_default(),
+                            ru_summary: extract_quoted_field(body, "ru_summary").unwrap_or_default(),
+                        });
+                    }
+                    cursor = brace_pos + body.len() + 2;
+                    continue;
+                }
+            }
+            cursor = idx + "AbilityDef".len();
+        }
+    }
+    out
+}
+
+fn emit_rust_first_abilities_and_locale(
+    project_dir: &Path,
+    dist_dir: &Path,
+    abilities: &[ParsedAbilityDef],
+) -> Result<(), String> {
+    if abilities.is_empty() {
+        return Ok(());
+    }
+
+    // 1. dist/scripts/npc/npc_abilities_custom.txt
+    let mut kv = String::from("// Auto-generated from Rust AbilityDef specs by dota2-rust build\n\"DOTAAbilities\"\n{\n");
+    for ab in abilities {
+        kv.push_str(&format!("    \"{}\"\n    {{\n", ab.name));
+        kv.push_str("        \"BaseClass\" \"ability_lua\"\n");
+        kv.push_str(&format!("        \"ScriptFile\" \"abilities/{}\"\n", ab.name));
+        if !ab.texture.is_empty() {
+            kv.push_str(&format!("        \"AbilityTextureName\" \"{}\"\n", ab.texture));
+        }
+        kv.push_str(&format!("        \"AbilityBehavior\" \"{}\"\n", ab.behavior_kv));
+        if !ab.cast_range.is_empty() {
+            kv.push_str(&format!("        \"AbilityCastRange\" \"{}\"\n", ab.cast_range));
+        }
+        if !ab.cooldown.is_empty() {
+            kv.push_str(&format!("        \"AbilityCooldown\" \"{}\"\n", ab.cooldown));
+        }
+        if !ab.mana_cost.is_empty() {
+            kv.push_str(&format!("        \"AbilityManaCost\" \"{}\"\n", ab.mana_cost));
+        }
+        if !ab.cast_point.is_empty() {
+            kv.push_str(&format!("        \"AbilityCastPoint\" \"{}\"\n", ab.cast_point));
+        }
+        if !ab.specials.is_empty() {
+            kv.push_str("        \"AbilityValues\"\n        {\n");
+            for sp in &ab.specials {
+                kv.push_str(&format!("            \"{}\" \"{}\"\n", sp.key, sp.values));
+            }
+            kv.push_str("        }\n");
+        }
+        kv.push_str("    }\n");
+    }
+    kv.push_str("}\n");
+    write_chunk(&dist_dir.join("scripts").join("npc").join("npc_abilities_custom.txt"), &kv)
+        .map_err(|e| e.to_string())?;
+
+    // 2. Append ability tooltip tokens into addon_english.txt & addon_russian.txt (and panorama/localization/)
+    for (lang, file_name, is_ru) in [
+        ("English", "addon_english.txt", false),
+        ("Russian", "addon_russian.txt", true),
+    ] {
+        let base_path = project_dir.join("resource").join(file_name);
+        let mut addon_title = String::from("Dota 2 Rust Custom Game");
+        if let Ok(raw) = fs::read_to_string(&base_path) {
+            if let Some(pos) = raw.find("\"addon_game_name\"") {
+                let rest = &raw[pos + "\"addon_game_name\"".len()..];
+                if let Some(q1) = rest.find('"') {
+                    if let Some(q2) = rest[q1 + 1..].find('"') {
+                        addon_title = rest[q1 + 1..q1 + 1 + q2].to_string();
+                    }
+                }
+            }
+        }
+
+        let mut loc = format!(
+            "\"lang\"\n{{\n    \"Language\" \"{lang}\"\n    \"Tokens\"\n    {{\n        \"addon_game_name\" \"{addon_title}\"\n"
+        );
+        for ab in abilities {
+            let name = if is_ru { &ab.ru_name } else { &ab.en_name };
+            let desc = if is_ru { &ab.ru_desc } else { &ab.en_desc };
+            let summary = if is_ru { &ab.ru_summary } else { &ab.en_summary };
+            if !name.is_empty() {
+                loc.push_str(&format!("        \"DOTA_Tooltip_Ability_{}\" \"{}\"\n", ab.name, name));
+            }
+            if !desc.is_empty() {
+                loc.push_str(&format!(
+                    "        \"DOTA_Tooltip_Ability_{}_Description\" \"{}\"\n",
+                    ab.name, desc
+                ));
+            }
+            if !summary.is_empty() {
+                loc.push_str(&format!(
+                    "        \"DOTA_Tooltip_Ability_{}_SummaryDescription\" \"{}\"\n",
+                    ab.name, summary
+                ));
+            }
+            for sp in &ab.specials {
+                let lbl = if is_ru { &sp.ru_label } else { &sp.en_label };
+                if !lbl.is_empty() {
+                    loc.push_str(&format!(
+                        "        \"DOTA_Tooltip_Ability_{}_{}\" \"{}\"\n",
+                        ab.name, sp.key, lbl
+                    ));
+                }
+            }
+        }
+        loc.push_str("    }\n}\n");
+
+        write_chunk(&dist_dir.join("resource").join(file_name), &loc).map_err(|e| e.to_string())?;
+        write_chunk(
+            &dist_dir.join("panorama").join("localization").join(file_name),
+            &loc,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
 pub struct BuildOptions {
     pub project_dir: PathBuf,
     pub opt_level: String,
@@ -535,6 +840,18 @@ pub fn run_build(opts: &BuildOptions) -> Result<(), String> {
     let dist_dir = opts.project_dir.join("dist");
     let vscripts_dir = dist_dir.join("scripts").join("vscripts");
     fs::create_dir_all(&vscripts_dir).map_err(|e| e.to_string())?;
+
+    // Sync Rust-first Panorama styles & images BEFORE cargo build so dota_panorama_builder
+    // writes XML/JS into `content/panorama/` with CSS/images already present.
+    let content_pano_dir = opts.project_dir.join("content").join("panorama");
+    let src_pano_dir = opts.project_dir.join("src").join("panorama");
+    if src_pano_dir.exists() {
+        fs::create_dir_all(&content_pano_dir).map_err(|e| e.to_string())?;
+        copy_tree(&src_pano_dir.join("styles"), &content_pano_dir.join("styles"))
+            .map_err(|e| e.to_string())?;
+        copy_tree(&src_pano_dir.join("images"), &content_pano_dir.join("images"))
+            .map_err(|e| e.to_string())?;
+    }
 
     let sdk_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let local_spider = sdk_dir
@@ -563,8 +880,8 @@ pub fn run_build(opts: &BuildOptions) -> Result<(), String> {
 
     for side in &sides {
         println!("[dota2-rust build] Compiling {crate_name} ({side}, wasm32-unknown-unknown)...");
-        let status = Command::new("cargo")
-            .current_dir(&opts.project_dir)
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&opts.project_dir)
             .args([
                 "build",
                 "--release",
@@ -576,7 +893,11 @@ pub fn run_build(opts: &BuildOptions) -> Result<(), String> {
             ])
             .env_remove("HTTP_PROXY")
             .env_remove("HTTPS_PROXY")
-            .env_remove("ALL_PROXY")
+            .env_remove("ALL_PROXY");
+        if src_pano_dir.exists() {
+            cmd.env("DOTA_PANORAMA_CONTENT_DIR", &content_pano_dir);
+        }
+        let status = cmd
             .status()
             .map_err(|e| format!("failed to run cargo build: {e}"))?;
         if !status.success() {
@@ -728,6 +1049,10 @@ pub fn run_build(opts: &BuildOptions) -> Result<(), String> {
         &dist_dir.join("scripts").join("npc"),
     )
     .map_err(|e| e.to_string())?;
+
+    // Extract Rust-first AbilityDef specs -> npc_abilities_custom.txt + EN/RU localization
+    let parsed_abilities = parse_ability_defs_from_src(&opts.project_dir.join("src"));
+    emit_rust_first_abilities_and_locale(&opts.project_dir, &dist_dir, &parsed_abilities)?;
 
     let net_tables_dst = dist_dir.join("scripts").join("custom_net_tables.txt");
     let net_tables_src = opts.project_dir.join("scripts").join("custom_net_tables.txt");

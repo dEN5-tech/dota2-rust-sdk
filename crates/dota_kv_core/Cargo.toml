@@ -1,0 +1,10 @@
+[package]
+name = "dota_kv_core"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+pest = "2.7"
+pest_derive = "2.7"
+proc-macro2 = "1"
+serde_json = "1.0"

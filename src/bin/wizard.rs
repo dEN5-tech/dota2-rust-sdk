@@ -354,15 +354,31 @@ fn main() {
         .join("spider-cli.exe");
     let _spider_exe_path = ensure_spider_cli(&local_spider_fallback);
 
-    let sdk_dep = if cfg.local_sdk {
-        format!(
-            "dota2_rust_sdk = {{ path = \"{}\", default-features = false }}",
-            to_toml_path(&sdk_path)
-        )
+    let sdk_deps = if cfg.local_sdk {
+        let mut s = format!(
+            "dota2_rust_sdk = {{ path = \"{}\", default-features = false }}\n\
+             dota_modifier_macro = {{ path = \"{}\" }}\n",
+            to_toml_path(&sdk_path),
+            to_toml_path(&sdk_path.join("crates").join("dota_modifier_macro")),
+        );
+        if cfg.with_panorama {
+            s.push_str(&format!(
+                "dota_panorama_builder = {{ path = \"{}\" }}\n",
+                to_toml_path(&sdk_path.join("crates").join("dota_panorama_builder")),
+            ));
+        }
+        s
     } else {
-        format!(
-            "dota2_rust_sdk = {{ git = \"{SDK_GIT_URL}\", branch = \"main\", default-features = false }}"
-        )
+        let mut s = format!(
+            "dota2_rust_sdk = {{ git = \"{SDK_GIT_URL}\", branch = \"main\", default-features = false }}\n\
+             dota_modifier_macro = {{ git = \"{SDK_GIT_URL}\", branch = \"main\" }}\n"
+        );
+        if cfg.with_panorama {
+            s.push_str(&format!(
+                "dota_panorama_builder = {{ git = \"{SDK_GIT_URL}\", branch = \"main\" }}\n"
+            ));
+        }
+        s
     };
 
     let cargo_toml = format!(
@@ -380,8 +396,7 @@ server = ["dota2_rust_sdk/server"]
 client = ["dota2_rust_sdk/client"]
 
 [dependencies]
-{sdk_dep}
-
+{sdk_deps}
 [profile.release]
 opt-level = "z"
 lto = true
@@ -389,14 +404,18 @@ panic = "abort"
 strip = true
 "#,
         name = cfg.name,
-        sdk_dep = sdk_dep,
+        sdk_deps = sdk_deps,
     );
 
     let cargo_config = r#"[build]
 target = "wasm32-unknown-unknown"
 "#;
 
-    let panorama_mod_decl = "";
+    let panorama_mod_decl = if cfg.with_panorama {
+        "#[cfg(feature = \"server\")]\npub mod panorama;\n"
+    } else {
+        ""
+    };
 
     let lib_rs = format!(
         r#"#![no_std]
@@ -411,6 +430,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {{
 
 use dota2_rust_sdk::prelude::*;
 
+pub mod abilities;
 {panorama_mod_decl}
 #[cfg(feature = "server")]
 dota_export! {{
@@ -426,7 +446,7 @@ dota_export! {{
             gr.set_hero_selection_time(15.0);
             gr.set_pre_game_time(5.0);
         }}
-        game::print("[{title}] Addon activated!\n");
+        game::print("[{title}] Hello World from Rust-First Dota 2 SDK!\n");
     }}
 }}
 
@@ -440,6 +460,65 @@ dota_export! {{
         panorama_mod_decl = panorama_mod_decl,
         title = cfg.title,
     );
+
+    let abilities_rs = r#"//! Rust-first Dota 2 custom abilities & tooltips.
+//! `dota2-rust build` automatically compiles every `AbilityDef` here into:
+//!   - `dist/scripts/npc/npc_abilities_custom.txt` (with `AbilityValues`)
+//!   - `dist/resource/addon_english.txt` & `addon_russian.txt`
+//!   - `dist/panorama/localization/addon_english.txt` & `addon_russian.txt`
+
+use dota2_rust_sdk::prelude::*;
+
+pub const HELLO_FROST_BOLT: AbilityDef = AbilityDef {
+    name: "hello_frost_bolt",
+    texture: "drow_ranger_frost_arrows",
+    behavior: AbilityBehavior::PASSIVE,
+    target_team: TargetTeam::Enemy,
+    target_type: TargetType::HeroBasic,
+    damage_type: DamageType::Magical,
+    spell_immunity: SpellImmunity::EnemiesNo,
+    cast_range: "700",
+    cooldown: "6 5 4 3",
+    mana_cost: "50",
+    cast_point: "0.2",
+    specials: &[
+        AbilitySpecial {
+            key: "bonus_damage",
+            field_type: FieldType::Integer,
+            values: "60 110 160 220",
+            en_label: "BONUS DAMAGE:",
+            ru_label: "ДОП. УРОН:",
+        },
+        AbilitySpecial {
+            key: "slow_pct",
+            field_type: FieldType::Integer,
+            values: "20 30 40 50",
+            en_label: "%MOVEMENT SLOW:",
+            ru_label: "%ЗАМЕДЛЕНИЕ:",
+        },
+    ],
+    locale: AbilityLocale {
+        en_name: "Frost Bolt",
+        en_desc: "Empowers attacks with frost, dealing %bonus_damage% bonus magical damage and slowing movement by %slow_pct%%%.",
+        en_summary: "Deals %bonus_damage% bonus magical damage and slows.",
+        ru_name: "Ледяной болт",
+        ru_desc: "Усиливает атаки холодом, нанося %bonus_damage% доп. магического урона и замедляя цель на %slow_pct%%%.",
+        ru_summary: "Наносит %bonus_damage% доп. магического урона и замедляет.",
+    },
+};
+
+#[cfg(feature = "server")]
+dota_export! {
+    fn ability_hello_frost_bolt__OnSpellStart(ab_id: i32) {
+        let ab = Entity(ab_id);
+        if ab.is_valid() {
+            let dmg = ab.special_value_for("bonus_damage");
+            let msg = alloc::format!("[hello_frost_bolt] OnSpellStart bonus_damage={}\n", dmg as i32);
+            game::print(&msg);
+        }
+    }
+}
+"#;
 
     let addoninfo_txt = format!(
         r#""AddonInfo"
@@ -507,6 +586,8 @@ exit $LASTEXITCODE
     write_file(&project_dir.join(".cargo").join("config.toml"), cargo_config)
         .expect("write .cargo/config.toml");
     write_file(&project_dir.join("src").join("lib.rs"), &lib_rs).expect("write src/lib.rs");
+    write_file(&project_dir.join("src").join("abilities.rs"), abilities_rs)
+        .expect("write src/abilities.rs");
     write_file(&project_dir.join("addoninfo.txt"), &addoninfo_txt).expect("write addoninfo.txt");
     write_file(
         &project_dir.join("resource").join("addon_english.txt"),
@@ -553,28 +634,6 @@ exit $LASTEXITCODE
     .expect("write dist/resource/addon_russian.txt");
 
     if cfg.with_panorama {
-        let pano_dir = project_dir.join("content").join("panorama");
-        let manifest_xml = r#"<root>
-    <Panel>
-        <CustomUIElement type="Hud" layoutfile="file://{resources}/layout/custom_game/hud.xml" />
-    </Panel>
-</root>
-"#;
-        let hud_xml = format!(
-            r#"<root>
-    <styles>
-        <include src="file://{{resources}}/styles/custom_game/hud.css" />
-    </styles>
-    <scripts>
-        <include src="file://{{resources}}/scripts/custom_game/hud.js" />
-    </scripts>
-    <Panel class="HudRoot" hittest="false">
-        <Label id="AddonTitle" text="{title}" hittest="false" />
-    </Panel>
-</root>
-"#,
-            title = cfg.title
-        );
         let hud_css = r#".HudRoot {
     width: 100%;
     height: 100%;
@@ -591,40 +650,65 @@ exit $LASTEXITCODE
     text-transform: uppercase;
 }
 "#;
-        let hud_js = format!(
-            r#"(function () {{
-    $.Msg("[{title}] Panorama HUD loaded");
-}})();
+        let pano_mod_rs = format!(
+            r#"//! Rust-first Panorama UI powered by `dota_panorama_builder`.
+//! During `dota2-rust build`, these macros automatically emit XML & JS into `content/panorama/`.
+
+use dota_panorama_builder::{{panorama_js_file, panorama_layout_file}};
+
+pub mod custom_ui_manifest {{
+    super::panorama_layout_file!(
+        "layout/custom_game/custom_ui_manifest.xml",
+        <Panel>
+            <CustomUIElement type="Hud" layoutfile="file://{{resources}}/layout/custom_game/hud.xml" />
+        </Panel>
+    );
+}}
+
+pub mod hud {{
+    super::panorama_layout_file!(
+        "layout/custom_game/hud.xml",
+        <styles>
+            <include src="file://{{resources}}/styles/custom_game/hud.css" />
+        </styles>
+        <scripts>
+            <include src="file://{{resources}}/scripts/custom_game/hud.js" />
+        </scripts>
+        <Panel class="HudRoot" hittest="false">
+            <Label id="AddonTitle" text="{title}" hittest="false" />
+        </Panel>
+    );
+
+    pub mod script {{
+        super::super::panorama_js_file!(
+            "scripts/custom_game/hud.js",
+            {{
+                (function () {{
+                    $.Msg("[{title}] Rust-first Panorama HUD loaded");
+                }})();
+            }}
+        );
+    }}
+}}
 "#,
             title = cfg.title
         );
 
         write_file(
-            &pano_dir
-                .join("layout")
+            &project_dir.join("src").join("panorama").join("mod.rs"),
+            &pano_mod_rs,
+        )
+        .expect("write src/panorama/mod.rs");
+        write_file(
+            &project_dir
+                .join("src")
+                .join("panorama")
+                .join("styles")
                 .join("custom_game")
-                .join("custom_ui_manifest.xml"),
-            manifest_xml,
-        )
-        .expect("write custom_ui_manifest.xml");
-        write_file(
-            &pano_dir.join("layout").join("custom_game").join("hud.xml"),
-            &hud_xml,
-        )
-        .expect("write hud.xml");
-        write_file(
-            &pano_dir.join("styles").join("custom_game").join("hud.css"),
+                .join("hud.css"),
             hud_css,
         )
-        .expect("write hud.css");
-        write_file(
-            &pano_dir
-                .join("scripts")
-                .join("custom_game")
-                .join("hud.js"),
-            &hud_js,
-        )
-        .expect("write hud.js");
+        .expect("write src/panorama/styles/custom_game/hud.css");
     }
 
     println!("\nCreated Dota 2 Rust project at: {}", project_dir.display());

@@ -356,10 +356,8 @@ fn main() {
 
     let sdk_deps = if cfg.local_sdk {
         let mut s = format!(
-            "dota2_rust_sdk = {{ path = \"{}\", default-features = false }}\n\
-             dota_modifier_macro = {{ path = \"{}\" }}\n",
+            "dota2_rust_sdk = {{ path = \"{}\", default-features = false }}\n",
             to_toml_path(&sdk_path),
-            to_toml_path(&sdk_path.join("crates").join("dota_modifier_macro")),
         );
         if cfg.with_panorama {
             s.push_str(&format!(
@@ -370,8 +368,7 @@ fn main() {
         s
     } else {
         let mut s = format!(
-            "dota2_rust_sdk = {{ git = \"{SDK_GIT_URL}\", branch = \"main\", default-features = false }}\n\
-             dota_modifier_macro = {{ git = \"{SDK_GIT_URL}\", branch = \"main\" }}\n"
+            "dota2_rust_sdk = {{ git = \"{SDK_GIT_URL}\", branch = \"main\", default-features = false }}\n"
         );
         if cfg.with_panorama {
             s.push_str(&format!(
@@ -474,7 +471,7 @@ pub const HELLO_FROST_BOLT: AbilityDef = AbilityDef {
     texture: "drow_ranger_frost_arrows",
     behavior: AbilityBehavior::PASSIVE,
     target_team: TargetTeam::Enemy,
-    target_type: TargetType::HeroBasic,
+    target_type: TargetType::HeroAndBasic,
     damage_type: DamageType::Magical,
     spell_immunity: SpellImmunity::EnemiesNo,
     cast_range: "700",
@@ -512,7 +509,7 @@ dota_export! {
     fn ability_hello_frost_bolt__OnSpellStart(ab_id: i32) {
         let ab = Entity(ab_id);
         if ab.is_valid() {
-            let dmg = ab.special_value_for("bonus_damage");
+            let dmg = ab.special_value("bonus_damage");
             let msg = alloc::format!("[hello_frost_bolt] OnSpellStart bonus_damage={}\n", dmg as i32);
             game::print(&msg);
         }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const SDK_DIR: &str = env!("CARGO_MANIFEST_DIR");
+const SDK_GIT_URL: &str = "https://github.com/dEN5-tech/dota2-rust-sdk";
 const SPIDER_RELEASE_URL: &str =
     "https://github.com/dEN5-tech/Spider/releases/download/v0.1.0-dota/spider-cli-windows-x86_64.exe";
 
@@ -67,6 +68,7 @@ struct WizardConfig {
     map_name: String,
     with_panorama: bool,
     link_to_dota: bool,
+    local_sdk: bool,
     dota_dir: PathBuf,
 }
 
@@ -197,6 +199,7 @@ OPTIONS:
   --dota-dir <path>       Path to 'dota 2 beta' installation
   --no-panorama           Skip Panorama UI scaffolding
   --no-link               Do not create game/content junctions in Dota 2
+  --local-sdk             Use local path dependency instead of GitHub SDK
   --yes, -y               Non-interactive mode (accept defaults)
   --help, -h              Show this help
 "#
@@ -211,6 +214,7 @@ fn parse_args() -> Result<Option<WizardConfig>, String> {
     let mut dota_dir: Option<PathBuf> = None;
     let mut with_panorama: Option<bool> = None;
     let mut link_to_dota: Option<bool> = None;
+    let mut local_sdk = false;
     let mut non_interactive = false;
 
     let mut i = 0;
@@ -223,6 +227,7 @@ fn parse_args() -> Result<Option<WizardConfig>, String> {
             "-y" | "--yes" => non_interactive = true,
             "--no-panorama" => with_panorama = Some(false),
             "--no-link" => link_to_dota = Some(false),
+            "--local-sdk" => local_sdk = true,
             "--name" => {
                 i += 1;
                 name = Some(args.get(i).ok_or("--name requires a value")?.clone());
@@ -257,11 +262,12 @@ fn parse_args() -> Result<Option<WizardConfig>, String> {
             map_name: map_name.unwrap_or_else(|| "main".to_string()),
             with_panorama: with_panorama.unwrap_or(true),
             link_to_dota: link_to_dota.unwrap_or(true),
+            local_sdk,
             dota_dir: detected_dota,
         }
     } else {
         println!("\n=== Dota 2 Rust SDK Project Wizard ===");
-        println!("  SDK root: {SDK_DIR}\n");
+        println!("  SDK repo: {SDK_GIT_URL}\n");
         let raw_name = match name {
             Some(n) => n,
             None => prompt_line("Addon / project name", "my_dota_addon"),
@@ -308,6 +314,7 @@ fn parse_args() -> Result<Option<WizardConfig>, String> {
             map_name,
             with_panorama,
             link_to_dota,
+            local_sdk,
             dota_dir,
         }
     };
@@ -340,11 +347,6 @@ fn main() {
 
     let to_toml_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
 
-    let sdk_toml = to_toml_path(&sdk_path);
-    let mod_macro_path = workspace_root.join("dota_modifier_macro");
-    let kv_macro_path = workspace_root.join("dota_kv_macro");
-    let pano_builder_path = workspace_root.join("dota_panorama_builder");
-    let test_runner_path = workspace_root.join("dota_test_runner");
     let local_spider_fallback = workspace_root
         .join("Spider")
         .join("target")
@@ -352,33 +354,15 @@ fn main() {
         .join("spider-cli.exe");
     let _spider_exe_path = ensure_spider_cli(&local_spider_fallback);
 
-    let mut optional_deps = String::new();
-    if mod_macro_path.exists() {
-        optional_deps.push_str(&format!(
-            "dota_modifier_macro = {{ path = \"{}\" }}\n",
-            to_toml_path(&mod_macro_path)
-        ));
-    }
-    if kv_macro_path.exists() {
-        optional_deps.push_str(&format!(
-            "dota_kv_macro = {{ path = \"{}\" }}\n",
-            to_toml_path(&kv_macro_path)
-        ));
-    }
-    if cfg.with_panorama && pano_builder_path.exists() {
-        optional_deps.push_str(&format!(
-            "dota_panorama_builder = {{ path = \"{}\" }}\n",
-            to_toml_path(&pano_builder_path)
-        ));
-    }
-
-    let dev_deps = if test_runner_path.exists() {
+    let sdk_dep = if cfg.local_sdk {
         format!(
-            "\n[dev-dependencies]\ndota_test_runner = {{ path = \"{}\" }}\ngenco = \"0.18\"\n",
-            to_toml_path(&test_runner_path)
+            "dota2_rust_sdk = {{ path = \"{}\", default-features = false }}",
+            to_toml_path(&sdk_path)
         )
     } else {
-        String::new()
+        format!(
+            "dota2_rust_sdk = {{ git = \"{SDK_GIT_URL}\", branch = \"main\", default-features = false }}"
+        )
     };
 
     let cargo_toml = format!(
@@ -396,8 +380,8 @@ server = ["dota2_rust_sdk/server"]
 client = ["dota2_rust_sdk/client"]
 
 [dependencies]
-dota2_rust_sdk = {{ path = "{sdk_toml}", default-features = false }}
-{optional_deps}{dev_deps}
+{sdk_dep}
+
 [profile.release]
 opt-level = "z"
 lto = true
@@ -405,20 +389,14 @@ panic = "abort"
 strip = true
 "#,
         name = cfg.name,
-        sdk_toml = sdk_toml,
-        optional_deps = optional_deps,
-        dev_deps = dev_deps,
+        sdk_dep = sdk_dep,
     );
 
     let cargo_config = r#"[build]
 target = "wasm32-unknown-unknown"
 "#;
 
-    let panorama_mod_decl = if cfg.with_panorama && pano_builder_path.exists() {
-        "pub mod panorama;\n"
-    } else {
-        ""
-    };
+    let panorama_mod_decl = "";
 
     let lib_rs = format!(
         r#"#![no_std]
@@ -647,14 +625,6 @@ exit $LASTEXITCODE
             &hud_js,
         )
         .expect("write hud.js");
-
-        if pano_builder_path.exists() {
-            let pano_mod_rs = r#"// Panorama UI modules for this addon.
-// Raw XML/CSS/JS live in `content/panorama/` (linked directly to Dota 2 content/dota_addons/<name>/panorama).
-"#;
-            write_file(&project_dir.join("src").join("panorama").join("mod.rs"), pano_mod_rs)
-                .expect("write src/panorama/mod.rs");
-        }
     }
 
     println!("\nCreated Dota 2 Rust project at: {}", project_dir.display());

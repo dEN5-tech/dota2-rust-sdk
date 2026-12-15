@@ -1,0 +1,34 @@
+[package]
+name = "dota2_rust_sdk"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+description = "No-std Rust SDK for Dota 2 custom games compiled via Spider (Targets/LuaJITDota)"
+
+[features]
+default = ["panic_handler", "server"]
+panic_handler = []
+server = []
+client = []
+cli = ["dep:full_moon", "dep:genco"]
+
+[[bin]]
+name = "dota2-rust"
+path = "src/bin/dota2_rust.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "dota2-rust-new"
+path = "src/bin/wizard.rs"
+required-features = ["cli"]
+
+[dependencies]
+paste = "1.0"
+glam = { version = "0.29", default-features = false, features = ["libm"] }
+hecs = { version = "0.10", default-features = false }
+linked_list_allocator = { version = "0.10", default-features = false, features = ["use_spin"] }
+full_moon = { version = "2", features = ["luajit"], optional = true }
+genco = { version = "0.18", optional = true }
+
+[build-dependencies]
+genco = "0.18"

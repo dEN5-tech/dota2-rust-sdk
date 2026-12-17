@@ -202,13 +202,20 @@ const SCHEMAS: &[TableStructSpec] = &[
     },
 ];
 
+fn field_attr(kind: &FieldKind) -> &'static str {
+    match kind {
+        FieldKind::Entity | FieldKind::OptEntity => "#[builder(into)] ",
+        _ => "",
+    }
+}
+
 fn emit_struct(spec: &TableStructSpec) -> Tokens<()> {
     let lt = if needs_lifetime(spec) { "<'a>" } else { "" };
     let name = spec.name;
     quote! {
-        #[derive(Copy, Clone, Debug)]
+        #[derive(::bon::Builder, Copy, Clone, Debug)]
         pub struct $name$lt {
-            $(for f in spec.fields join ($['\r']) => pub $(f.rust_name): $(rust_ty(&f.kind)),)
+            $(for f in spec.fields join ($['\r']) => $(field_attr(&f.kind))pub $(f.rust_name): $(rust_ty(&f.kind)),)
         }
 
         impl$lt Default for $name$lt {
@@ -334,6 +341,46 @@ fn main() {
         }
 
         #[cfg(feature = "server")]
+        impl ApplyDamageTable {
+            #[inline]
+            pub fn apply(&self) -> f32 {
+                apply_damage_typed(self)
+            }
+        }
+
+        #[cfg(feature = "server")]
+        impl ExecuteOrderTable {
+            #[inline]
+            pub fn execute(&self) {
+                execute_order_typed(self);
+            }
+        }
+
+        #[cfg(feature = "server")]
+        impl LinearProjectileTable<'_> {
+            #[inline]
+            pub fn spawn(&self, projectile_manager: impl Into<Entity>) -> i32 {
+                create_linear_projectile_typed(projectile_manager.into(), self)
+            }
+        }
+
+        #[cfg(feature = "server")]
+        impl TrackingProjectileTable<'_> {
+            #[inline]
+            pub fn spawn(&self, projectile_manager: impl Into<Entity>) -> i32 {
+                create_tracking_projectile_typed(projectile_manager.into(), self)
+            }
+        }
+
+        #[cfg(feature = "server")]
+        impl CreateEffectTable<'_> {
+            #[inline]
+            pub fn spawn(&self) -> bool {
+                create_effect_typed(self)
+            }
+        }
+
+        #[cfg(feature = "server")]
         pub fn speak_concept_table(npc: Entity, criteria: &LuaTable) {
             npc.speak_concept(criteria.as_entity());
         }
@@ -349,6 +396,7 @@ fn main() {
 
     generate_handle_sugar(&out_dir);
     generate_ffi_sugar(&out_dir);
+    generate_class_hierarchy(&out_dir);
 }
 
 #[derive(Debug, Clone)]
@@ -1365,4 +1413,239 @@ fn generate_handle_sugar(out_dir: &PathBuf) {
     let dest = out_dir.join("generated_handles.rs");
     fs::write(dest, tokens.to_file_string().expect("genco format failed"))
         .expect("failed to write generated_handles.rs");
+}
+
+struct ClassNode {
+    name: String,
+    extend: Option<String>,
+    client_name: Option<String>,
+}
+
+struct ClassMethodSig {
+    class_name: String,
+    method_name: String,
+    params: Vec<(String, String)>,
+    ret: Option<String>,
+}
+
+fn parse_class_methods(
+    src: &str,
+    raw_prefix: &str,
+    known_classes: &[(String, String)], // (lookup_prefix, canonical_class_name) sorted by prefix len desc
+) -> Vec<ClassMethodSig> {
+    let mut out = Vec::new();
+    let mut in_entity = false;
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("impl ") && trimmed.contains("Entity") {
+            in_entity = true;
+            continue;
+        }
+        if trimmed == "}" {
+            in_entity = false;
+            continue;
+        }
+        if !in_entity || !trimmed.starts_with("pub fn ") {
+            continue;
+        }
+        let Some(raw_pos) = trimmed.find(raw_prefix) else {
+            continue;
+        };
+        let after_prefix = &trimmed[raw_pos + raw_prefix.len()..];
+        let Some((_, canonical_class)) = known_classes
+            .iter()
+            .find(|(pfx, _)| after_prefix.starts_with(pfx.as_str()))
+        else {
+            continue;
+        };
+
+        let Some(open) = trimmed.find('(') else { continue };
+        let Some(close) = trimmed[open + 1..].find(')') else { continue };
+        let method_name = trimmed["pub fn ".len()..open].trim().to_string();
+        let params_raw = &trimmed[open + 1..open + 1 + close];
+        let after_paren = &trimmed[open + 1 + close + 1..];
+        let body_start = after_paren.find('{').unwrap_or(after_paren.len());
+        let ret_raw = after_paren[..body_start].trim();
+        let ret = ret_raw
+            .strip_prefix("->")
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+
+        let mut params = Vec::new();
+        for p in params_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if p == "self" || p == "&self" {
+                continue;
+            }
+            if let Some((pname, pty)) = p.split_once(':') {
+                params.push((pname.trim().to_string(), pty.trim().to_string()));
+            }
+        }
+
+        out.push(ClassMethodSig {
+            class_name: canonical_class.clone(),
+            method_name,
+            params,
+            ret,
+        });
+    }
+    out
+}
+
+fn format_class_method(sig: &ClassMethodSig, cfg_attr: &str) -> String {
+    let mut param_decls = vec!["&self".to_string()];
+    let mut call_args = Vec::new();
+    for (pname, pty) in &sig.params {
+        if pty == "Entity" {
+            param_decls.push(format!("{pname}: impl Into<Entity>"));
+            call_args.push(format!("{pname}.into()"));
+        } else {
+            param_decls.push(format!("{pname}: {pty}"));
+            call_args.push(pname.clone());
+        }
+    }
+    let ret_sig = sig
+        .ret
+        .as_ref()
+        .map(|r| format!(" -> {r}"))
+        .unwrap_or_default();
+    format!(
+        "{cfg_attr} #[inline(always)] pub fn {}({}){ret_sig} {{ self.as_entity().{}({}) }}",
+        sig.method_name,
+        param_decls.join(", "),
+        sig.method_name,
+        call_args.join(", "),
+    )
+}
+
+fn generate_class_hierarchy(out_dir: &PathBuf) {
+    println!("cargo:rerun-if-changed=data/class_hierarchy.txt");
+    let raw = fs::read_to_string("data/class_hierarchy.txt").unwrap_or_default();
+
+    let mut nodes: Vec<ClassNode> = Vec::new();
+    for line in raw.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut parts = l.split('|');
+        let name = parts.next().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let extend = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let client_name = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        nodes.push(ClassNode {
+            name,
+            extend,
+            client_name,
+        });
+    }
+
+    let mut lookup: Vec<(String, String)> = Vec::new();
+    for n in &nodes {
+        lookup.push((format!("{}_", n.name), n.name.clone()));
+        if let Some(ref cli) = n.client_name {
+            if cli != &n.name {
+                lookup.push((format!("{cli}_"), n.name.clone()));
+            }
+        }
+    }
+    lookup.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    let srv_src = fs::read_to_string("src/generated.rs").unwrap_or_default();
+    let cli_src = fs::read_to_string("src/generated_client.rs").unwrap_or_default();
+    let srv_methods = parse_class_methods(&srv_src, "raw::dota_m_", &lookup);
+    let cli_methods = parse_class_methods(&cli_src, "raw::dota_cm_", &lookup);
+
+    let mut srv_by_class: std::collections::BTreeMap<String, Vec<ClassMethodSig>> =
+        std::collections::BTreeMap::new();
+    for m in srv_methods {
+        srv_by_class.entry(m.class_name.clone()).or_default().push(m);
+    }
+    let mut cli_by_class: std::collections::BTreeMap<String, Vec<ClassMethodSig>> =
+        std::collections::BTreeMap::new();
+    for m in cli_methods {
+        cli_by_class.entry(m.class_name.clone()).or_default().push(m);
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("// AUTO-GENERATED BY dota2_rust_sdk/build.rs FROM data/class_hierarchy.txt — DO NOT EDIT.".to_string());
+    lines.push("use core::ops::Deref;".to_string());
+    lines.push("use crate::entity::Entity;".to_string());
+    lines.push("use crate::math::Vec3;".to_string());
+
+    for n in &nodes {
+        let name = &n.name;
+        if let Some(ref parent) = n.extend {
+            lines.push(format!(
+                "#[repr(transparent)] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub struct {name}(pub {parent});"
+            ));
+            lines.push(format!(
+                "impl Deref for {name} {{ type Target = {parent}; #[inline(always)] fn deref(&self) -> &Self::Target {{ &self.0 }} }}"
+            ));
+            lines.push(format!(
+                "impl From<{name}> for {parent} {{ #[inline(always)] fn from(v: {name}) -> Self {{ v.0 }} }}"
+            ));
+            lines.push(format!(
+                "impl {name} {{ #[inline(always)] pub const fn from_entity(entity: Entity) -> Self {{ Self({parent}::from_entity(entity)) }} #[inline(always)] pub const fn as_entity(&self) -> Entity {{ self.0.as_entity() }} }}"
+            ));
+        } else {
+            lines.push(format!(
+                "#[repr(transparent)] #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)] pub struct {name}(pub Entity);"
+            ));
+            lines.push(format!(
+                "impl {name} {{ #[inline(always)] pub const fn from_entity(entity: Entity) -> Self {{ Self(entity) }} #[inline(always)] pub const fn as_entity(&self) -> Entity {{ self.0 }} }}"
+            ));
+        }
+        lines.push(format!(
+            "impl From<{name}> for Entity {{ #[inline(always)] fn from(v: {name}) -> Self {{ v.as_entity() }} }}"
+        ));
+        lines.push(format!(
+            "impl From<Entity> for {name} {{ #[inline(always)] fn from(e: Entity) -> Self {{ Self::from_entity(e) }} }}"
+        ));
+
+        let mut method_lines = Vec::new();
+        let mut seen_srv = std::collections::HashSet::new();
+        seen_srv.insert("from_entity".to_string());
+        seen_srv.insert("as_entity".to_string());
+        if let Some(ms) = srv_by_class.get(name) {
+            for m in ms {
+                if seen_srv.insert(m.method_name.clone()) {
+                    method_lines.push(format_class_method(m, "#[cfg(feature = \"server\")]"));
+                }
+            }
+        }
+
+        let mut seen_cli = std::collections::HashSet::new();
+        seen_cli.insert("from_entity".to_string());
+        seen_cli.insert("as_entity".to_string());
+        if let Some(ms) = cli_by_class.get(name) {
+            for m in ms {
+                if seen_cli.insert(m.method_name.clone()) {
+                    method_lines.push(format_class_method(
+                        m,
+                        "#[cfg(all(feature = \"client\", not(feature = \"server\")))]",
+                    ));
+                }
+            }
+        }
+
+        if !method_lines.is_empty() {
+            lines.push(format!("impl {name} {{"));
+            lines.extend(method_lines);
+            lines.push("}".to_string());
+        }
+    }
+
+    let dest = out_dir.join("generated_hierarchy.rs");
+    fs::write(dest, lines.join("\n")).expect("failed to write generated_hierarchy.rs");
 }

@@ -22,9 +22,11 @@ macro_rules! dota_export {
     };
 }
 
+pub use bon;
 pub use paste;
 pub mod ability_def;
 pub mod dota_ts_utils;
+pub mod types;
 #[cfg(feature = "server")]
 pub mod generated;
 #[cfg(feature = "server")]
@@ -304,7 +306,7 @@ pub mod math {
 
 pub mod entity {
     #[repr(transparent)]
-    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
     pub struct Entity(pub i32);
 
     #[repr(transparent)]
